@@ -34,6 +34,11 @@ function TaskRow({ task, onChange, onRemove }) {
       <button type="button" onClick={onRemove} aria-label="Remove task" className="row-start-1 col-start-2 rounded-lg px-2 py-1 text-lg text-[#5c6964] hover:text-pend sm:col-start-3">
         ✕
       </button>
+      {task.original && task.original !== task.text && (
+        <p className="col-span-2 -mt-1 text-xs text-[#5c6964] sm:col-span-3">
+          Written as: <span className="italic">{task.original}</span>
+        </p>
+      )}
     </li>
   );
 }

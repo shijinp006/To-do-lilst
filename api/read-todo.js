@@ -11,6 +11,7 @@ const MODELS = (process.env.GEMINI_MODEL || "gemini-3.8-flash,gemini-3.1-flash-l
 const TodoSchema = z.object({
   tasks: z.array(
     z.object({
+      original: z.string(),
       text: z.string(),
       status: z.enum(["done", "pending", "both"]),
     }),
@@ -18,14 +19,31 @@ const TodoSchema = z.object({
 });
 
 const PROMPT = `The attached image is a photo or screenshot of a to-do list. It may be handwritten, in English or Malayalam/Manglish.
-Extract every task and its status.
+Extract every task and its status, then rewrite each task as a clean line for a professional daily work report.
+
+For each task return:
+- "original": the task exactly as written in the image, spelling mistakes included.
+- "text": the improved version:
+  - Fix all spelling and grammar mistakes.
+  - Write it as a short, clear English work item that starts with a capital letter, e.g. "boat on page" → "Boat on-page SEO", "press d seo" → "Press release SEO", "clint mail" → "Email the client".
+  - Expand obvious shorthand and abbreviations when the meaning is clear; keep well-known terms such as SEO, API, UI as they are.
+  - Keep names of people, clients, products, websites and tools exactly as written, only fixing their capitalisation.
+  - Keep the meaning. Do not add details, numbers or results that are not in the image. If unsure what a word means, keep it as written.
+  - No full stop at the end. Keep it under about 12 words.
+
 Status rules:
 - "done", "complete", "completed", "finished", a tick mark ✓/✔/☑, or a struck-through item → "done"
 - "pending", "not done", an empty box ☐, a cross ✗, no tick, or no status at all → "pending"
 - A task marked done that also says continue / ongoing / tomorrow too → "both"
-Keep each task's wording as written; fix only obvious spelling. Leave out the status word itself, headings, dates and bullet symbols.
+Leave out the status word itself, headings, dates and bullet symbols.
 Only include tasks whose words you can actually see in the image. Never invent, guess or give example tasks.
 If the image is blank, unreadable, or has no to-do list, return {"tasks": []}.`;
+
+// Vercel stops the function at 60 s (vercel.json); leave room to send the reply.
+const TOTAL_BUDGET_MS = 55000;
+const ATTEMPT_TIMEOUT_MS = 30000;
+const RETRY_DELAY_MS = 2000;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const MEDIA_TYPES = ["image/jpeg", "image/png", "image/webp", "image/gif"];
 
@@ -52,29 +70,41 @@ export default async function handler(req, res) {
     },
   ];
 
-  // Try each model in turn; move on when one is busy, missing or too slow.
+  // Try each model in turn. A busy model (429/500/503/504 or no answer in time) gets one
+  // more try after a short wait before moving on; a missing model (404) is skipped at once.
+  // Every attempt shares one time budget so the function finishes before Vercel's limit.
+  const deadline = Date.now() + TOTAL_BUDGET_MS;
+  const attempts = MODELS.flatMap((model) => [model, model]);
   let lastError;
-  for (let i = 0; i < MODELS.length; i++) {
-    const isLast = i === MODELS.length - 1;
+  for (let i = 0; i < attempts.length; i++) {
+    const model = attempts[i];
+    if (i > 0 && model === attempts[i - 1]) {
+      // Second try of the same model: skip unless it was busy, then wait a moment.
+      const status = APICallError.isInstance(lastError) ? lastError.statusCode : undefined;
+      if (status === 404 || status === 400) continue;
+      await sleep(RETRY_DELAY_MS);
+    }
+    const remaining = deadline - Date.now();
+    if (remaining < 5000) break;
     try {
       const { output, finishReason } = await generateText({
-        model: google(MODELS[i]),
+        model: google(model),
         maxOutputTokens: 8000,
         maxRetries: 0,
-        abortSignal: AbortSignal.timeout(isLast ? 30000 : 20000),
+        abortSignal: AbortSignal.timeout(Math.min(ATTEMPT_TIMEOUT_MS, remaining)),
         output: Output.object({ schema: TodoSchema }),
         messages,
       });
       if (finishReason === "content-filter") {
         return res.status(422).json({ error: "This photo could not be read. Try another photo." });
       }
-      return res.status(200).json({ ...output, model: MODELS[i] });
+      return res.status(200).json({ ...output, model });
     } catch (error) {
       lastError = error;
       const status = APICallError.isInstance(error) ? error.statusCode : undefined;
-      const tryNext = !status || [404, 429, 500, 503, 504].includes(status);
-      if (!tryNext || isLast) break;
-      console.warn(`Gemini model ${MODELS[i]} failed (${status ?? error.name}); trying ${MODELS[i + 1]}`);
+      const tryAgain = !status || [404, 429, 500, 503, 504].includes(status);
+      if (!tryAgain) break;
+      console.warn(`Gemini model ${model} failed (${status ?? error.name}); ${i < attempts.length - 1 ? "retrying" : "giving up"}`);
     }
   }
 

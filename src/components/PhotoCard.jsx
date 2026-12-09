@@ -31,7 +31,10 @@ export default function PhotoCard({ onTasks }) {
 
       const tasks = (data.tasks || [])
         .filter((t) => t?.text?.trim())
-        .map((t) => makeTask(t.text.trim(), STATUSES.includes(t.status) ? t.status : "pending"));
+        .map((t) => ({
+          ...makeTask(t.text.trim(), STATUSES.includes(t.status) ? t.status : "pending"),
+          original: t.original?.trim() || "",
+        }));
       if (!tasks.length) {
         say("No tasks found in this photo. Try a clearer photo, or add tasks by hand.", true);
         return;
@@ -39,7 +42,12 @@ export default function PhotoCard({ onTasks }) {
       onTasks(tasks);
       const done = tasks.filter((t) => t.status !== "pending").length;
       const next = tasks.filter((t) => t.status !== "done").length;
-      say(`Read ${tasks.length} tasks: ${done} done, ${next} for the next day. Check them below.`);
+      const fixed = tasks.filter((t) => t.original && t.original !== t.text).length;
+      say(
+        `Read ${tasks.length} tasks: ${done} done, ${next} for the next day.` +
+          (fixed ? ` Cleaned up the wording of ${fixed}.` : "") +
+          " Check them below.",
+      );
     } catch (err) {
       say(`${err.message} You can also add tasks by hand.`, true);
     } finally {
